@@ -424,7 +424,6 @@ class GraphNodes:
         }
 
     def _extract_slot_from_text(self, state: GraphState, text: str) -> dict | None:
-        import re
         slots = state.get("available_slots", [])
         if not slots:
             return None
@@ -1002,7 +1001,6 @@ class GraphNodes:
             return {**state, "patient_email": text.strip(), "appointment_step": "phone", "ui": "", "response": "What phone number should we use?"}
 
         if step == "phone":
-            import re
             digits = re.sub(r"\D", "", text)
             if len(digits) < 5 or len(digits) > 15:
                 if guard_enabled:
@@ -1858,7 +1856,6 @@ class GraphNodes:
 
     def _extract_identifier_from_text(self, text: str) -> str | None:
         """Extract appointment token, patient ID, or phone number from user text."""
-        import re
         t = text.strip()
         if t.startswith("appt:"):
             return t.removeprefix("appt:").strip()
