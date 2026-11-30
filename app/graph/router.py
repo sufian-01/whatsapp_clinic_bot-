@@ -1,6 +1,7 @@
 """Routing helpers for the conversational graph."""
 
 import logging
+import re
 from typing import Any, Optional
 from ..tools.doctors import match_health_concern, resolve_specialization
 
@@ -18,13 +19,11 @@ _SPECIALIZATION_TERMS = (
 
 def _has_doctor_term(text: str) -> bool:
     """Return True only if a standalone doctor/physician/specialist term is present."""
-    import re
     return bool(re.search(r"\b(doctor|doctors|dr|dr\.|physician|gynecologist|cardiologist|pediatrician|dermatologist|orthopedic|specialist)\b", text.lower()))
 
 
 def _is_draft_cancel_or_rejection(text: str) -> bool:
     """True if user wants to cancel, abandon, reject, or stop the current in-progress booking flow."""
-    import re
     lowered = text.casefold().strip()
     if _is_cancel_query(lowered):
         return True
@@ -130,7 +129,6 @@ def classify_intent(state: dict, llm: Optional[Any] = None) -> dict:
 
     # 3. Fast direct field validations (avoid unnecessary LLM calls for obvious answers)
     curr_step = state.get("appointment_step")
-    import re
     from ..core.feature_flags import is_feature_enabled, FEATURE_BOOKING_GUARD_V2
     if curr_step and is_feature_enabled(state.get("feature_flags", {}), FEATURE_BOOKING_GUARD_V2, default=False):
         if state.get("awaiting_idle_recovery"):
@@ -395,7 +393,6 @@ def classify_intent(state: dict, llm: Optional[Any] = None) -> dict:
 
 def _is_booking_query(text: str) -> bool:
     """True if user wants to book an appointment, consult a doctor, or reserve a slot."""
-    import re
     lowered = text.casefold()
 
     # Rule out queries that clearly belong to other intents
@@ -438,7 +435,6 @@ def _is_booking_query(text: str) -> bool:
 
 def _is_reschedule_query(text: str) -> bool:
     """True if text indicates intent to reschedule or change an appointment."""
-    import re
     lowered = text.casefold()
     reschedule_terms = (
         "reschedule", "re-schedule", "postpone", "prepone",
@@ -464,7 +460,6 @@ def _is_reschedule_query(text: str) -> bool:
 
 def _is_cancel_query(text: str) -> bool:
     """True if text indicates intent to cancel an appointment."""
-    import re
     lowered = text.casefold()
     # Avoid routing policy/inquiry questions
     if any(q in lowered for q in ("policy", "rule", "rules", "charge", "charges", "fee")):
@@ -495,7 +490,6 @@ def _is_cancel_query(text: str) -> bool:
 
 def _is_clinic_hours_query(text: str) -> bool:
     """True if user asks general clinic hours/timing rather than their personal appointment time."""
-    import re
     lowered = text.casefold()
     if any(p in lowered for p in ("mera", "meri", "mujhe", "my", "appointment", "appoinment", "token", "tkn")):
         return False
@@ -508,7 +502,6 @@ def _is_clinic_hours_query(text: str) -> bool:
 
 def _is_existing_appointment_query(text: str) -> bool:
     """True if patient is asking about their already booked appointment or arrival timing."""
-    import re
     lowered = text.casefold()
 
     # Rule out reschedule or cancel intents
@@ -609,7 +602,6 @@ def _is_doctor_list_query(text: str) -> bool:
     - "kon kon se dr hai"
     - "kaun se doctor hain"
     """
-    import re
     has_list_trigger = any(
         phrase in text for phrase in (
             "which doctor", "which dr", "available doctor", "list doctor",
@@ -650,7 +642,6 @@ def _is_doctor_list_query(text: str) -> bool:
 
 def _is_greeting(text: str) -> bool:
     """True if user input is an initial greeting or conversation opener without a specific query."""
-    import re
     lowered = text.casefold().strip()
     if not lowered:
         return False
