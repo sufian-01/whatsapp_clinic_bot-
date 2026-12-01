@@ -372,7 +372,7 @@ def test_doctor_slot_creation_valid(crm_services):
     crm, _, _, _ = crm_services
     slot = crm.create_doctor_slot(
         doctor_id="D1",
-        date_val="2026-11-20",
+        date_val=(date.today() + timedelta(days=5)).isoformat(),
         start_time="11:00 AM",
         end_time="11:30 AM",
         user="dr_arjun",

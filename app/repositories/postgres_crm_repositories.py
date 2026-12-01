@@ -232,6 +232,8 @@ class PostgresPatientRepository:
 
                 if token_no and doc_row:
                     # Resolve slot if available
+                    appt_date = patient.appointment_date or datetime.now(timezone.utc).strftime("%Y-%m-%d")
+                    appt_time = patient.appointment_time or "10:00 AM"
                     slot_id = None
                     if patient.appointment_date and patient.appointment_time:
                         slot_row = session.execute(
@@ -248,14 +250,33 @@ class PostgresPatientRepository:
                             slot_row.booked_patient_id = pat_row.patient_id
                             slot_row.booked_token_no = token_no
 
+                    # Free previously cancelled appointment occupying the exact slot tuple
+                    # so re-booking a released slot succeeds without violating uq_appointment_doctor_datetime.
+                    existing_appt = session.execute(
+                        select(Appointment).where(
+                            Appointment.tenant_id == tenant_id,
+                            Appointment.doctor_id == doc_row.id,
+                            Appointment.appointment_date == appt_date,
+                            Appointment.appointment_time == appt_time,
+                        )
+                    ).scalars().first()
+                    if existing_appt and (existing_appt.booking_status or "").strip().casefold() == "cancelled":
+                        orig_time = existing_appt.appointment_time
+                        existing_appt.notes = (
+                            f"{existing_appt.notes} | vacated_slot_time={orig_time}".strip(" |")
+                            if existing_appt.notes else f"vacated_slot_time={orig_time}"
+                        )
+                        existing_appt.appointment_time = f"X-{existing_appt.id[:12]}"[:20]
+                        session.flush()
+
                     appt_row = Appointment(
                         tenant_id=tenant_id,
                         token_no=token_no,
                         patient_id=pat_row.id,
                         doctor_id=doc_row.id,
                         slot_id=slot_id,
-                        appointment_date=patient.appointment_date or datetime.now(timezone.utc).strftime("%Y-%m-%d"),
-                        appointment_time=patient.appointment_time or "10:00 AM",
+                        appointment_date=appt_date,
+                        appointment_time=appt_time,
                         amount=str(patient.amount or "500"),
                         payment_method=patient.payment_method or "Offline",
                         payment_status=patient.payment_status or "Pending",
@@ -879,7 +900,8 @@ class PostgresDoctorDirectory:
             return active
         available = []
         for d in active:
-            slots = slot_repository.get_available_slots(d["Doctor Name"], date)
+            slots_res = slot_repository.get_available_slots(d["Doctor Name"], date)
+            slots = slots_res.get("slots", []) if isinstance(slots_res, dict) else slots_res
             if slots:
                 available.append(d)
         return available

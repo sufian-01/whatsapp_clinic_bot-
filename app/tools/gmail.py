@@ -1,5 +1,7 @@
 """Structured Gmail invoice delivery tool using the existing Gmail foundation."""
 
+import re
+
 
 class GmailTools:
     def __init__(self, sender) -> None:
@@ -13,7 +15,6 @@ class GmailTools:
             return {"success": False, "email_sent": False, "recipient": recipient, "invoice_number": invoice_number, "error_code": "GMAIL_SEND_FAILED"}
 
     def send_appointment_confirmation_email(self, recipient: str, appointment_data: dict, clinic_name: str, support_phone: str) -> dict:
-        import re
         if not recipient or not re.match(r".+@.+\..+", recipient):
             return {"success": False, "email_sent": False, "skipped": True, "reason": "No valid email"}
         
@@ -68,7 +69,6 @@ class GmailTools:
         support_phone: str,
         pdf_path: str,
     ) -> dict:
-        import re
         if not recipient or not re.match(r".+@.+\..+", recipient):
             return {"success": False, "email_sent": False, "skipped": True, "reason": "No valid email"}
 
