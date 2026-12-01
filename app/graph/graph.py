@@ -1,7 +1,7 @@
 """Build the clinic conversation graph with deterministic threading and checkpoints."""
 
+import logging
 import re
-import uuid
 from typing import Any, Optional
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, START, StateGraph
@@ -9,10 +9,12 @@ from langgraph.graph import END, START, StateGraph
 from .nodes import GraphNodes
 from .state import GraphState
 
+logger = logging.getLogger(__name__)
+
 
 def build_whatsapp_thread_id(clinic_id: str, phone: str) -> str:
     """Generate deterministic LangGraph thread_id for multi-tenant isolation.
-    
+
     Format: clinic:{clinic_id}:whatsapp:{phone_e164}
     Guarantees that conversations for the same patient across different clinics never leak,
     and same patient within the same clinic preserves state deterministically.
@@ -25,15 +27,22 @@ def build_whatsapp_thread_id(clinic_id: str, phone: str) -> str:
 
 
 class CheckpointedGraph:
-    """Runnable wrapper providing automatic thread_id configuration for checkpointers.
-    
+    """Runnable wrapper providing automatic thread_id configuration and checkpointer resilience.
+
     Ensures that multi-turn conversations retain LangGraph checkpoints across turns
-    keyed by tenant and patient phone, while also gracefully handling one-shot calls.
+    keyed by tenant and patient phone, while gracefully falling back to in-memory
+    checkpointing if the persistent checkpointer encounters a transient database failure.
     """
 
-    def __init__(self, inner: Any, checkpointer: Optional[Any] = None) -> None:
+    def __init__(
+        self,
+        inner: Any,
+        checkpointer: Optional[Any] = None,
+        fallback_inner: Optional[Any] = None,
+    ) -> None:
         self._inner = inner
         self._checkpointer = checkpointer
+        self._fallback_inner = fallback_inner
 
     def invoke(self, state: Any, config: Optional[dict] = None, **kwargs: Any) -> Any:
         if not isinstance(state, dict):
@@ -48,7 +57,33 @@ class CheckpointedGraph:
             configurable["thread_id"] = build_whatsapp_thread_id(cid, phone)
 
         cfg["configurable"] = configurable
-        return self._inner.invoke(state, config=cfg, **kwargs)
+        try:
+            return self._inner.invoke(state, config=cfg, **kwargs)
+        except Exception as exc:
+            # If the persistent checkpointer (e.g. PostgresSaver) failed due to a
+            # dropped connection or checkpoint deserialization issue, fall back to
+            # the in-memory checkpointer graph so the patient still receives a reply.
+            if self._fallback_inner is not None and self._is_checkpointer_error(exc):
+                logger.warning(
+                    "[CHECKPOINT] Persistent checkpointer failed (%s: %s); retrying with MemorySaver fallback.",
+                    type(exc).__name__,
+                    exc,
+                )
+                return self._fallback_inner.invoke(state, config=cfg, **kwargs)
+            raise
+
+    @staticmethod
+    def _is_checkpointer_error(exc: Exception) -> bool:
+        mod = (type(exc).__module__ or "").lower()
+        name = type(exc).__name__.lower()
+        msg = str(exc).lower()
+        if mod.startswith(("psycopg", "langgraph.checkpoint")):
+            return True
+        if any(k in name for k in ("operationalerror", "interfaceerror", "pooltimeout", "poolerror")):
+            return True
+        if any(k in msg for k in ("connection", "checkpoint", "ssl error", "unexpected eof", "pool")):
+            return True
+        return False
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._inner, name)
@@ -99,6 +134,8 @@ def build_graph(nodes: GraphNodes, checkpointer: Optional[Any] = None) -> Checkp
     graph.add_edge("human_support", END)
     graph.add_edge("answer", END)
 
-    cp = checkpointer if checkpointer is not None else MemorySaver()
+    mem_cp = MemorySaver()
+    cp = checkpointer if checkpointer is not None else mem_cp
     compiled = graph.compile(checkpointer=cp)
-    return CheckpointedGraph(compiled, checkpointer=cp)
+    fallback_compiled = graph.compile(checkpointer=mem_cp) if cp is not mem_cp else None
+    return CheckpointedGraph(compiled, checkpointer=cp, fallback_inner=fallback_compiled)

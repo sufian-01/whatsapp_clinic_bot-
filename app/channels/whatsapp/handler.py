@@ -390,7 +390,7 @@ class WhatsAppHandler:
 
         if is_unsupported:
             guidance = (
-                f"Hello! 👋 I am the AI Medical Assistant for {self.settings.clinic_name}.\n\n"
+                f"Hello! 👋 I am the AI Medical Assistant for {clinic_name}.\n\n"
                 "I received your attachment. For privacy and clinical safety, files and attachments "
                 "are reviewed directly with the doctor during your appointment.\n\n"
                 "You can message me to book, check, reschedule, or cancel appointments, or ask about clinic timings!"
@@ -432,6 +432,17 @@ class WhatsAppHandler:
                     legacy_state = self.sessions.get(legacy_session_key)
                     if legacy_state and legacy_state.get("phone"):
                         state = legacy_state
+                config = {"configurable": {"thread_id": thread_id}}
+                if not state.get("phone"):
+                    get_state_fn = getattr(self.graph, "get_state", None)
+                    if callable(get_state_fn):
+                        try:
+                            snap = await asyncio.to_thread(get_state_fn, config)
+                            snap_vals = getattr(snap, "values", None) if snap else None
+                            if isinstance(snap_vals, dict) and snap_vals:
+                                state = {**snap_vals, **state}
+                        except Exception:
+                            logger.debug("Failed to read persisted checkpoint state for thread_id=%s", thread_id)
                 state["chat_id"] = thread_id
                 state["thread_id"] = thread_id
                 state["user_text"] = user_input
@@ -463,6 +474,7 @@ class WhatsAppHandler:
                 else:
                     state["messages"] = history[-10:]
 
+                reply_sent = False
                 try:
                     # Invoke LangGraph with deterministic thread_id for checkpointer
                     logger.info(
@@ -472,11 +484,13 @@ class WhatsAppHandler:
                         hashlib.sha256(sender_phone.encode()).hexdigest()[:8],
                         msg_id[:16],
                     )
-                    config = {"configurable": {"thread_id": thread_id}}
                     try:
                         result = await asyncio.to_thread(self.graph.invoke, state, config=config)
-                    except TypeError:
-                        result = await asyncio.to_thread(self.graph.invoke, state)
+                    except TypeError as te:
+                        if "config" in str(te):
+                            result = await asyncio.to_thread(self.graph.invoke, state)
+                        else:
+                            raise
 
                     response_text = result.get("response", "")
                     if not response_text:
@@ -503,39 +517,44 @@ class WhatsAppHandler:
                         tenant_id=tenant_id,
                         conversation_id=conv_id,
                     )
+                    reply_sent = True
 
-                    self.sessions.save(thread_id, result)
-                    self.sessions.save(legacy_session_key, result)
+                    try:
+                        self.sessions.save(thread_id, result)
+                        self.sessions.save(legacy_session_key, result)
+                    except Exception:
+                        logger.exception("Failed to save session state for thread_id=%s", thread_id)
                 except Exception:
                     logger.exception(
                         "Failed to process WhatsApp AI message for thread_id=%s tenant=%s",
                         thread_id,
                         tenant_id,
                     )
-                    support = self.settings.support_phone or "the clinic reception"
-                    err_reply = (
-                        "I apologize, but I am temporarily unable to complete your request. "
-                        f"Please try again shortly or contact our clinic directly at {support}."
-                    )
-                    res = self.client.send_text(sender_phone, err_reply, phone_number_id=phone_number_id)
-                    if self.repository:
-                        try:
-                            out_wamid = (
-                                res.get("data", {}).get("messages", [{}])[0].get("id")
-                                if res and res.get("data") else None
-                            )
-                            self.repository.record_outbound_message(
-                                tenant_id=tenant_id,
-                                conversation_id=conv_id,
-                                whatsapp_message_id=out_wamid,
-                                phone_number=sender_phone,
-                                message_type="text",
-                                body=err_reply,
-                                status="sent" if res.get("success") else "failed",
-                                raw_payload=json.dumps(res) if res else None,
-                            )
-                        except Exception:
-                            pass
+                    if not reply_sent:
+                        support = support_phone or self.settings.support_phone or "the clinic reception"
+                        err_reply = (
+                            "I apologize, but I am temporarily unable to complete your request. "
+                            f"Please try again shortly or contact our clinic directly at {support}."
+                        )
+                        res = self.client.send_text(sender_phone, err_reply, phone_number_id=phone_number_id)
+                        if self.repository:
+                            try:
+                                out_wamid = (
+                                    res.get("data", {}).get("messages", [{}])[0].get("id")
+                                    if res and res.get("data") else None
+                                )
+                                self.repository.record_outbound_message(
+                                    tenant_id=tenant_id,
+                                    conversation_id=conv_id,
+                                    whatsapp_message_id=out_wamid,
+                                    phone_number=sender_phone,
+                                    message_type="text",
+                                    body=err_reply,
+                                    status="sent" if res.get("success") else "failed",
+                                    raw_payload=json.dumps(res) if res else None,
+                                )
+                            except Exception:
+                                pass
 
     def _extract_message_text(self, message: WhatsAppMessage) -> tuple[str, bool]:
         """Extract user prompt from various WhatsApp message types."""
@@ -551,7 +570,10 @@ class WhatsAppHandler:
                 return inter.list_reply.id or inter.list_reply.title, False
 
         if m_type == "button":
-            return getattr(message, "text", {}).get("body", "button_reply"), False
+            msg_text = getattr(message, "text", None)
+            if isinstance(msg_text, dict):
+                return msg_text.get("body") or "button_reply", False
+            return getattr(msg_text, "body", None) or "button_reply", False
 
         if m_type in ("image", "document", "video", "sticker"):
             return "", True
@@ -677,7 +699,7 @@ class WhatsAppHandler:
                 body=body_text[:1024],
                 button_text="Select Doctor",
                 sections=[{"title": "Available Doctors", "rows": rows}],
-                header=self.settings.clinic_name[:60],
+                header=clinic_name[:60],
                 footer="Tap 'Select Doctor' below",
                 phone_number_id=effective_phone_id,
             )
@@ -696,7 +718,7 @@ class WhatsAppHandler:
                     to=recipient,
                     body=_format_whatsapp_markdown(response_text)[:1024],
                     buttons=buttons,
-                    header=self.settings.clinic_name[:60],
+                    header=clinic_name[:60],
                     phone_number_id=effective_phone_id,
                 )
             else:
@@ -714,7 +736,7 @@ class WhatsAppHandler:
                     body=_format_whatsapp_markdown(response_text)[:1024],
                     button_text="Select Time Slot",
                     sections=[{"title": "Available Slots", "rows": rows}],
-                    header=self.settings.clinic_name[:60],
+                    header=clinic_name[:60],
                     footer="Tap 'Select Time Slot' below",
                     phone_number_id=effective_phone_id,
                 )
@@ -725,7 +747,8 @@ class WhatsAppHandler:
             ui == "confirm"
             or step == "confirmation"
             or (
-                "confirm" in response_text.lower()
+                not step
+                and "confirm" in response_text.lower()
                 and any(w in response_text.lower() for w in ("book", "appointment", "schedule"))
                 and "confirmed" not in response_text.lower()
             )

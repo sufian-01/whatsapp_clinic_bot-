@@ -2,6 +2,7 @@
 
 Provides:
 - PostgreSQL-backed persistent checkpointer (`PostgresSaver`) for production.
+- Connection pool health checks and idle recycling for cloud/PaaS stability.
 - Automatic table setup on PostgreSQL initialization.
 - Graceful in-memory fallback (`MemorySaver`) for development, SQLite, and isolated tests.
 """
@@ -16,9 +17,10 @@ logger = logging.getLogger(__name__)
 
 def get_graph_checkpointer(database_url: Optional[str] = None) -> BaseCheckpointSaver:
     """Return a configured LangGraph checkpointer.
-    
+
     If database_url is provided and points to PostgreSQL, initializes PostgresSaver
-    and ensures checkpoint tables exist. Otherwise falls back to MemorySaver.
+    with connection health checking and ensures checkpoint tables exist.
+    Otherwise falls back to MemorySaver.
     """
     clean_url = (database_url or "").strip()
     # Normalize URL if needed
@@ -40,9 +42,19 @@ def get_graph_checkpointer(database_url: Optional[str] = None) -> BaseCheckpoint
             logger.info("[CHECKPOINT] Initializing PostgreSQL-backed LangGraph checkpointer with connection pool...")
             pool = ConnectionPool(
                 conn_string,
-                min_size=1,
+                min_size=0,
                 max_size=10,
-                kwargs={"autocommit": True, "prepare_threshold": 0, "row_factory": dict_row},
+                open=True,
+                max_idle=120.0,
+                max_lifetime=300.0,
+                reconnect_timeout=10.0,
+                check=ConnectionPool.check_connection,
+                kwargs={
+                    "autocommit": True,
+                    "prepare_threshold": 0,
+                    "row_factory": dict_row,
+                    "connect_timeout": 10,
+                },
             )
             saver = PostgresSaver(pool)
             try:

@@ -777,7 +777,7 @@ class GraphNodes:
 
         # Guard: If user sends greeting during active booking flow, acknowledge and guide nicely
         if _is_greeting(text):
-            doc_name = state.get("doctor_name") or (state.get("appointment_draft") or {}).get("Doctor Name", "")
+            doc_name = state.get("doctor_name") or (state.get("appointment_draft") or {}).get("doctor_name") or (state.get("appointment_draft") or {}).get("Doctor Name", "")
             step_prompts = {
                 "name": "Kripya patient ka poora naam batayein.",
                 "doctor": "Kripya doctor ka naam batayein ya upar diye gaye options me se chunein.",
@@ -887,10 +887,12 @@ class GraphNodes:
                             "patient_email": pemail or state.get("patient_email", ""),
                             "relationship_type": rel,
                             "appointment_draft": draft,
-                            "appointment_step": "pre_patient_date",
+                            "appointment_step": "date",
                             "pending_field": "date",
                         }, doc_obj)
                         res["appointment_draft"] = draft
+                        if res.get("appointment_step") == "pre_patient_date":
+                            res["appointment_step"] = "date"
                         return res
 
                 doctors = self._doctors.get_active_doctors() if self._doctors else []
@@ -1068,7 +1070,7 @@ class GraphNodes:
 
             if not slot:
                 return {**state, "response": "That slot is no longer available. Please select another slot."}
-            if step == "pre_patient_slot":
+            if not (state.get("patient_name") or "").strip():
                 return {
                     **state,
                     "slot_id": slot_id,
@@ -1099,11 +1101,15 @@ class GraphNodes:
                             "response": f"⚠️ Notice: {state.get('patient_name', 'Patient')} ka Dr. {d_name} ke saath {a_date} ko already appointment booked hai.",
                         }
             if not self._slots or not self._patients:
-                return {**state, "response": "Booking storage is not configured. Please contact the clinic team at " + self._support_phone + "."}
+                support = state.get("support_phone") or self._support_phone
+                return {**state, "response": "Booking storage is not configured. Please contact the clinic team at " + support + "."}
+            slot_id = state.get("slot_id", "")
+            if not slot_id:
+                return {**state, "appointment_step": "slot", "response": "Please select an available time slot first."}
             try:
                 patient_id = state.get("patient_id") or self._generate_patient_id()
                 token_no = state.get("token_no") or self._generate_token()
-                booking_result = self._slots.book_slot(state["slot_id"], patient_id, token_no)
+                booking_result = self._slots.book_slot(slot_id, patient_id, token_no)
             except Exception:
                 logger.exception("Slot booking tool failed")
                 return {**state, "response": "I couldn't reserve that slot right now. Please try again."}
@@ -1229,10 +1235,10 @@ class GraphNodes:
                         chunk.get("text", str(chunk)) if isinstance(chunk, dict) else str(chunk)
                         for chunk in retrieved[:2]
                     )
-                    from ..prompt import load_system_prompt
                     clinic_n = state.get("clinic_name") or self._clinic_name
+                    support_p = state.get("support_phone") or self._support_phone
                     llm_ans = self._llm.answer(
-                        load_system_prompt(clinic_n, self._support_phone),
+                        load_system_prompt(clinic_n, support_p),
                         text,
                         context,
                         history=[],
@@ -1663,15 +1669,16 @@ class GraphNodes:
     def greeting_node(self, state: GraphState) -> GraphState:
         logger.info(">>> [AGENT NODE TRIGGERED] 'greeting' | user_text=%r", state.get("user_text", ""))
         text = state.get("user_text", "")
+        clinic_name = state.get("clinic_name") or self._clinic_name
         if _is_hindi_or_hinglish(text):
             welcome_text = (
-                f"Namaste! 🙏 *{self._clinic_name}* me aapka swagat hai.\n\n"
+                f"Namaste! 🙏 *{clinic_name}* me aapka swagat hai.\n\n"
                 "Main aapka AI assistant hoon. Main aapki kya madad kar sakta hoon?\n\n"
                 "Aap neeche diye gaye options me se chun sakte hain ya apna sawal sidhe pooch sakte hain:"
             )
         else:
             welcome_text = (
-                f"Hello! 👋 Welcome to *{self._clinic_name}*.\n\n"
+                f"Hello! 👋 Welcome to *{clinic_name}*.\n\n"
                 "How may I help you today?\n\n"
                 "Please select an option below or feel free to type your query directly:"
             )
@@ -1697,16 +1704,16 @@ class GraphNodes:
             except Exception:
                 pass
 
+        clinic_name = state.get("clinic_name") or self._clinic_name
+        support_phone = state.get("support_phone") or self._support_phone
+
         if found_reports:
             summary_lines = [f"- Prescription #{rx.get('id', '')} by Dr. {rx.get('doctor_name', 'Doctor')} on {str(rx.get('created_at', ''))[:10]}" for rx in found_reports[:3]]
             if _is_hindi_or_hinglish(state.get("user_text", "")):
-                res = f"Aapke digital prescriptions mil gaye hain:\n\n" + "\n".join(summary_lines) + f"\n\nKisi bhi lab test report ke liye aap clinic help desk par call kar sakte hain: {self._support_phone}."
+                res = f"Aapke digital prescriptions mil gaye hain:\n\n" + "\n".join(summary_lines) + f"\n\nKisi bhi lab test report ke liye aap clinic help desk par call kar sakte hain: {support_phone}."
             else:
-                res = f"Here are your latest digital prescriptions:\n\n" + "\n".join(summary_lines) + f"\n\nFor diagnostic lab test reports, please contact our laboratory reception at {self._support_phone}."
+                res = f"Here are your latest digital prescriptions:\n\n" + "\n".join(summary_lines) + f"\n\nFor diagnostic lab test reports, please contact our laboratory reception at {support_phone}."
             return {**state, "response": res}
-
-        clinic_name = state.get("clinic_name") or self._clinic_name
-        support_phone = state.get("support_phone") or self._support_phone
 
         if _is_hindi_or_hinglish(state.get("user_text", "")):
             msg = (
@@ -1796,7 +1803,7 @@ class GraphNodes:
         user_msg = state.get("user_text", "")
         is_greeting = state.get("intent") == "greeting" or (
             user_msg.strip().lower() in ("hi", "hii", "hello", "hey", "namaste", "hola", "salam")
-            and not state.get("appointment_step")
+            and state.get("appointment_step") in (None, "", "complete")
         )
 
         flags = state.get("feature_flags", {})
@@ -1825,6 +1832,8 @@ class GraphNodes:
                     user_msg,
                     context,
                 )
+            if not (response or "").strip():
+                raise ValueError("Empty LLM response")
         except Exception:
             logger.exception("Gemini completion failed")
             if is_greeting:

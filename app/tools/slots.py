@@ -1,6 +1,7 @@
 """Google Sheets appointment-slot repository for the temporary booking phase."""
 
 from datetime import date, datetime, timezone
+import re
 from threading import RLock
 import time
 from typing import Protocol
@@ -82,7 +83,6 @@ class SlotRepository:
         return records
 
     def get_available_slots(self, doctor: str, date: str) -> list[dict[str, str]]:
-        import re
         _, records = self._snapshot()
         clean_doc = re.sub(r"^(dr\.?|doctor)\s*", "", doctor.strip(), flags=re.I).strip().casefold()
         def _matches(rec_doc: str) -> bool:
@@ -105,7 +105,6 @@ class SlotRepository:
         from_date: str | None = None,
     ) -> list[dict[str, str]]:
         """Return unique, well-formed, unbooked slots on or after ``from_date``."""
-        import re
         _, records = self._snapshot()
         try:
             minimum = date.fromisoformat(from_date) if from_date else date.today()
@@ -142,7 +141,6 @@ class SlotRepository:
         return next((record for record in records if record.get("Slot ID") == slot_id), None)
 
     def get_booked_slots(self, doctor: str, date: str) -> list[dict[str, str]]:
-        import re
         _, records = self._snapshot()
         clean_doc = re.sub(r"^(dr\.?|doctor)\s*", "", doctor.strip(), flags=re.I).strip().casefold()
         def _matches(rec_doc: str) -> bool:

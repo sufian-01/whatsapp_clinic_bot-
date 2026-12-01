@@ -6,6 +6,7 @@ import logging
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from ..channels.whatsapp.client import normalize_phone_number
@@ -83,7 +84,14 @@ class WhatsAppRepository:
                 last_message_at=datetime.now(timezone.utc),
             )
             session.add(new_conv)
-            session.commit()
+            try:
+                session.commit()
+            except IntegrityError:
+                session.rollback()
+                existing = session.scalars(stmt).first()
+                if existing:
+                    return existing
+                raise
             session.refresh(new_conv)
             return new_conv
 

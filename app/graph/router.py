@@ -86,8 +86,11 @@ def classify_intent(state: dict, llm: Optional[Any] = None) -> dict:
     if clean_text in ("btn_my_reports", "📄 my reports", "my reports", "my reports / rx"):
         return {**state, "intent": "report_enquiry"}
 
+    curr_step = state.get("appointment_step")
+    has_active_booking = bool(curr_step and curr_step != "complete")
+
     # 1. Standalone greeting (only when not in an active booking/reschedule/cancel flow)
-    if _is_greeting(clean_text) and not state.get("appointment_step") and not state.get("reschedule_step") and not state.get("cancel_step"):
+    if _is_greeting(clean_text) and not has_active_booking and not state.get("reschedule_step") and not state.get("cancel_step"):
         logger.info("[ROUTER] User text: '%s' -> Classified Intent: 'greeting'", text)
         return {**state, "intent": "greeting"}
 
@@ -128,7 +131,6 @@ def classify_intent(state: dict, llm: Optional[Any] = None) -> dict:
         }
 
     # 3. Fast direct field validations (avoid unnecessary LLM calls for obvious answers)
-    curr_step = state.get("appointment_step")
     from ..core.feature_flags import is_feature_enabled, FEATURE_BOOKING_GUARD_V2
     if curr_step and is_feature_enabled(state.get("feature_flags", {}), FEATURE_BOOKING_GUARD_V2, default=False):
         if state.get("awaiting_idle_recovery"):
@@ -170,9 +172,13 @@ def classify_intent(state: dict, llm: Optional[Any] = None) -> dict:
         has_info = any(term in text for term in ("hours", "timing", "address", "fee", "fees", "cost", "parking"))
         if not is_q and not has_info and not _is_doctor_list_query(text) and not _is_draft_cancel_or_rejection(text):
             return {**state, "intent": "appointment_flow", "active_flow": "appointment_booking", "pending_field": "name"}
+    if curr_step == "confirmation" and clean_text in ("confirm", "yes", "book it"):
+        return {**state, "intent": "appointment_flow", "active_flow": "appointment_booking", "pending_field": "confirmation"}
+    if curr_step == "payment" and clean_text in ("payment_offline", "payment_online", "offline", "online", "pay at clinic", "cash", "razorpay", "upi"):
+        return {**state, "intent": "appointment_flow", "active_flow": "appointment_booking", "pending_field": "payment"}
 
     # Deterministic 0ms queries when not in flow (saves LLM tokens and quota)
-    if not curr_step and not state.get("reschedule_step") and not state.get("cancel_step"):
+    if not has_active_booking and not state.get("reschedule_step") and not state.get("cancel_step"):
         if _is_reschedule_query(text):
             logger.info("[ROUTER] User text: '%s' -> Classified Intent: 'appointment_reschedule' (deterministic)", text)
             return {**state, "intent": "appointment_reschedule"}
@@ -203,8 +209,11 @@ def classify_intent(state: dict, llm: Optional[Any] = None) -> dict:
             "history": state.get("messages", []),
         }
         if smart_intent_enabled:
+            last_msg = state.get("messages", [{}])[-1] if state.get("messages") else {}
             kwargs["expected_field"] = state.get("pending_field") or curr_step
-            kwargs["last_bot_question"] = state.get("last_bot_question") or (state.get("messages", [{}])[-1].get("text") if state.get("messages") else None)
+            kwargs["last_bot_question"] = state.get("last_bot_question") or (
+                last_msg.get("content") or last_msg.get("text") if isinstance(last_msg, dict) else None
+            )
             kwargs["collected_fields"] = list((state.get("appointment_draft") or {}).keys())
         ai_res = classify_with_ai(**kwargs)
         if ai_res and ai_res.get("intent"):
