@@ -1,6 +1,6 @@
 """PostgreSQL repository for WhatsApp conversations and messages."""
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import logging
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -110,6 +110,7 @@ class WhatsAppRepository:
         Returns (message_record, is_duplicate).
         """
         norm_phone = normalize_phone_number(phone_number) or phone_number.strip()
+        now = datetime.now(timezone.utc)
         with self.session_factory() as session:
             # Check existing message ID for deduplication
             if whatsapp_message_id:
@@ -119,13 +120,33 @@ class WhatsAppRepository:
                 )
                 existing = session.scalars(stmt).first()
                 if existing:
-                    logger.info(
-                        "Deduplicated existing inbound WhatsApp message in DB: tenant=%s, msg_id=%s",
-                        tenant_id, whatsapp_message_id,
-                    )
-                    return existing, True
+                    # Only deduplicate if a reply was already recorded or request is still in-flight (< 20s).
+                    # Interrupted messages without any subsequent outbound reply can be retried by Meta.
+                    has_reply = False
+                    if existing.conversation_id and existing.created_at is not None:
+                        reply_stmt = select(WhatsAppMessage.id).where(
+                            WhatsAppMessage.tenant_id == tenant_id,
+                            WhatsAppMessage.conversation_id == existing.conversation_id,
+                            WhatsAppMessage.direction == "outbound",
+                            WhatsAppMessage.created_at >= existing.created_at,
+                        )
+                        has_reply = session.scalars(reply_stmt).first() is not None
 
-            now = datetime.now(timezone.utc)
+                    last_ts = existing.updated_at or existing.created_at
+                    if last_ts is not None and last_ts.tzinfo is None:
+                        last_ts = last_ts.replace(tzinfo=timezone.utc)
+                    in_flight = last_ts is not None and (now - last_ts) < timedelta(seconds=20)
+                    if existing.status == "replied" or has_reply or in_flight:
+                        logger.info(
+                            "Deduplicated existing inbound WhatsApp message in DB: tenant=%s, msg_id=%s, status=%s",
+                            tenant_id, whatsapp_message_id, existing.status,
+                        )
+                        return existing, True
+                    existing.updated_at = now
+                    session.commit()
+                    session.refresh(existing)
+                    return existing, False
+
             msg = WhatsAppMessage(
                 tenant_id=tenant_id,
                 conversation_id=conversation_id,

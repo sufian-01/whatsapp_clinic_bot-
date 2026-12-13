@@ -110,6 +110,32 @@ class WhatsAppHandler:
         self._seen_messages: Dict[str, float] = {}  # message_id -> timestamp
         self._lock = Lock()
         self._dedup_ttl_seconds = 3600  # 1 hour
+        self._diagnostics: Dict[str, Any] = {
+            "webhooks_received": 0,
+            "signature_failures": 0,
+            "unmapped_phone_errors": 0,
+            "replies_sent": 0,
+            "meta_api_failures": 0,
+            "last_error": None,
+            "last_event_at": None,
+        }
+
+    def _record_diag(self, counter_key: Optional[str] = None, error: Optional[str] = None) -> None:
+        with self._lock:
+            self._diagnostics["last_event_at"] = datetime.now(timezone.utc).isoformat()
+            if counter_key and counter_key in self._diagnostics:
+                self._diagnostics[counter_key] += 1
+            if error is not None:
+                self._diagnostics["last_error"] = str(error)[:240]
+
+    def record_signature_failure(self, reason: str) -> None:
+        """Record webhook HMAC signature rejection without exposing secrets."""
+        self._record_diag("signature_failures", error=reason)
+
+    def get_diagnostics(self) -> Dict[str, Any]:
+        """Return safe runtime WhatsApp webhook diagnostics."""
+        with self._lock:
+            return dict(self._diagnostics)
 
     def is_duplicate(self, message_id: str) -> bool:
         """Check if message_id was already processed recently, pruning old entries."""
@@ -172,6 +198,7 @@ class WhatsAppHandler:
 
     async def handle_value(self, value: WhatsAppValue) -> None:
         """Process a WhatsApp webhook 'value' payload containing messages or statuses."""
+        self._record_diag("webhooks_received")
         phone_number_id = (
             value.metadata.phone_number_id
             if value.metadata and value.metadata.phone_number_id
@@ -187,6 +214,7 @@ class WhatsAppHandler:
         # 2. Process incoming messages
         if value.messages:
             if not tenant_id:
+                self._record_diag("unmapped_phone_errors", error=f"unmapped phone_number_id={phone_number_id}")
                 logger.error(
                     "FAIL-CLOSED: Inbound WhatsApp message received on unmapped phone_number_id=%s. "
                     "Rejecting request without accessing any clinic tenant data.",
@@ -512,7 +540,8 @@ class WhatsAppHandler:
                         self.sessions.save(legacy_session_key, result)
                     except Exception:
                         logger.exception("Failed to save session state for thread_id=%s", thread_id)
-                except Exception:
+                except Exception as exc:
+                    self._record_diag(error=f"{type(exc).__name__}: {exc}")
                     logger.exception(
                         "Failed to process WhatsApp AI message for thread_id=%s tenant=%s",
                         thread_id,
@@ -931,6 +960,7 @@ class WhatsAppHandler:
         logger.info("[WHATSAPP SEND] API response body=%s", res.get("raw_response") or json.dumps(res.get("data") or {}))
 
         if res.get("success"):
+            self._record_diag("replies_sent")
             out_wamid = (
                 res.get("data", {}).get("messages", [{}])[0].get("id")
                 if res and res.get("data") else "unknown"
@@ -942,6 +972,7 @@ class WhatsAppHandler:
         else:
             status_code = res.get("status_code")
             raw_err = res.get("error") or res.get("raw_response") or "Unknown error"
+            self._record_diag("meta_api_failures", error=f"HTTP {status_code}: {raw_err}")
             logger.error("!" * 60)
             logger.error(">>> [STEP 5: DISPATCH FAILED] Meta Cloud API Error (HTTP %s)", status_code)
             logger.error(">>> Error Detail: %s", raw_err)

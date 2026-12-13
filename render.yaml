@@ -84,4 +84,6 @@ services:
         sync: false
       - key: WHATSAPP_DEFAULT_COUNTRY_CODE
         value: "91"
+      - key: WHATSAPP_DEFAULT_CLINIC_ID
+        value: "default"
 
