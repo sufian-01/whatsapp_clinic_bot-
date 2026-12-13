@@ -319,6 +319,13 @@ def create_app() -> FastAPI:
                 "clinic": settings.clinic_name,
                 "rag_available": rag.is_available(),
                 "keep_alive": get_keep_alive_stats(),
+                "whatsapp": {
+                    "enabled": settings.whatsapp_enabled,
+                    "token_configured": bool(settings.whatsapp_access_token),
+                    "app_secret_configured": bool(settings.whatsapp_app_secret),
+                    "phone_number_id_configured": bool(settings.whatsapp_phone_number_id),
+                    "diagnostics": whatsapp_handler.get_diagnostics(),
+                },
             })
             if is_db_configured():
                 try:

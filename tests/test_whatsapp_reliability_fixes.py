@@ -369,3 +369,74 @@ def test_whatsapp_handler_interactive_failure_falls_back_to_plain_text():
     sent_kw = mock_client.send_text.call_args.kwargs
     assert "Welcome to our clinic" in sent_kw.get("text", "")
 
+
+def test_whatsapp_repository_retries_interrupted_inbound_after_timeout():
+    """Unreplied stale inbound message can be retried by Meta, while replied ones are deduplicated."""
+    from datetime import datetime, timedelta, timezone
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.pool import StaticPool
+    from app.db.base import Base
+    from app.db.models import Clinic
+    from app.repositories.whatsapp_repository import WhatsAppRepository
+
+    engine = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    Base.metadata.create_all(engine)
+    sf = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+
+    with sf() as s:
+        s.add(Clinic(id="default", name="Test Clinic", status="ACTIVE", is_active=True))
+        s.commit()
+
+    repo = WhatsAppRepository(sf)
+    conv = repo.get_or_create_conversation("default", "919876543210")
+
+    msg1, is_dup1 = repo.record_inbound_message("default", conv.id, "wamid.retry1", "919876543210", "text", "hi")
+    assert is_dup1 is False
+    # Immediate duplicate while still in-flight must be deduplicated
+    _, is_dup_fast = repo.record_inbound_message("default", conv.id, "wamid.retry1", "919876543210", "text", "hi")
+    assert is_dup_fast is True
+
+    # Simulate an earlier worker crashing before replying (stale > 20s)
+    with sf() as s:
+        row = s.get(type(msg1), msg1.id)
+        row.updated_at = datetime.now(timezone.utc) - timedelta(seconds=30)
+        s.commit()
+
+    _, is_dup_stale = repo.record_inbound_message("default", conv.id, "wamid.retry1", "919876543210", "text", "hi")
+    assert is_dup_stale is False
+
+    # Once an outbound reply is recorded for the conversation, retries must always be deduplicated
+    repo.record_outbound_message("default", conv.id, "wamid.out1", "919876543210", "text", "Hello!")
+    with sf() as s:
+        row = s.get(type(msg1), msg1.id)
+        row.updated_at = datetime.now(timezone.utc) - timedelta(seconds=60)
+        s.commit()
+    _, is_dup_replied = repo.record_inbound_message("default", conv.id, "wamid.retry1", "919876543210", "text", "hi")
+    assert is_dup_replied is True
+
+
+def test_whatsapp_handler_diagnostics_tracks_signature_and_meta_failures():
+    """Diagnostics record webhook counts, signature failures, and Meta API errors without secrets."""
+    import asyncio
+
+    settings = _make_settings()
+    mock_client = MagicMock()
+    mock_client.send_text.return_value = {"success": False, "status_code": 401, "error": "Session expired"}
+    mock_graph = MagicMock()
+    mock_graph.invoke.return_value = {"response": "Hello", "messages": []}
+
+    handler = WhatsAppHandler(settings=settings, graph=mock_graph, client=mock_client, sessions=SessionStore())
+    handler.record_signature_failure("Invalid X-Hub-Signature-256")
+    asyncio.run(
+        handler._handle_message(
+            message=WhatsAppMessage.model_validate({"from": "919876543210", "id": "wamid.diag1", "timestamp": "1", "type": "text", "text": {"body": "hi"}}),
+            tenant_id="tenant_a",
+            phone_number_id="10001",
+        )
+    )
+    diag = handler.get_diagnostics()
+    assert diag["signature_failures"] == 1
+    assert diag["meta_api_failures"] == 1
+    assert "401" in (diag["last_error"] or "")
+

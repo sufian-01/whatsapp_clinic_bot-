@@ -55,6 +55,9 @@ def create_whatsapp_router(settings: Settings, handler: WhatsAppHandler) -> APIR
         if settings.whatsapp_app_secret and x_hub_signature_256:
             if not verify_meta_signature(raw_body, x_hub_signature_256, settings.whatsapp_app_secret):
                 logger.warning("[WHATSAPP WEBHOOK] Signature verification failed.")
+                rec_sig = getattr(handler, "record_signature_failure", None)
+                if callable(rec_sig):
+                    rec_sig("Invalid X-Hub-Signature-256")
                 raise HTTPException(
                     status_code=status.HTTP_403_FORBIDDEN,
                     detail="Invalid X-Hub-Signature-256 webhook signature.",
@@ -62,6 +65,9 @@ def create_whatsapp_router(settings: Settings, handler: WhatsAppHandler) -> APIR
         elif settings.whatsapp_app_secret and not x_hub_signature_256:
             if settings.app_env.casefold() == "production":
                 logger.warning("[WHATSAPP WEBHOOK] Missing required signature in production.")
+                rec_sig = getattr(handler, "record_signature_failure", None)
+                if callable(rec_sig):
+                    rec_sig("Missing X-Hub-Signature-256 in production")
                 raise HTTPException(
                     status_code=status.HTTP_403_FORBIDDEN,
                     detail="Missing X-Hub-Signature-256 signature header.",

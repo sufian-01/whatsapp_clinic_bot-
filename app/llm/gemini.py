@@ -84,6 +84,10 @@ class GeminiClient:
                     or "resource_exhausted" in err_str
                     or "quota" in err_str
                     or "503" in err_str
+                    or "504" in err_str
+                    or "deadline_exceeded" in err_str
+                    or "timeout" in err_str
+                    or "timed out" in err_str
                     or "unavailable" in err_str
                     or "high demand" in err_str
                     or "not_found" in err_str

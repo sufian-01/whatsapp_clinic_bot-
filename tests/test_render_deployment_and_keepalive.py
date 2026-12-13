@@ -41,7 +41,7 @@ def test_health_endpoint_basic(client):
 
 
 def test_health_endpoint_details(client):
-    """Verify /health?details=true includes keep-alive stats and uptime."""
+    """Verify /health?details=true includes keep-alive stats, whatsapp diagnostics, and uptime."""
     response = client.get("/health?details=true")
     assert response.status_code == 200
     data = response.json()
@@ -49,6 +49,9 @@ def test_health_endpoint_details(client):
     assert "uptime_seconds" in data
     assert "keep_alive" in data
     assert "total_pings" in data["keep_alive"]
+    assert "whatsapp" in data
+    assert "diagnostics" in data["whatsapp"]
+    assert "token_configured" in data["whatsapp"]
 
 
 def test_resolve_keep_alive_url_precedence():
