@@ -11,6 +11,7 @@ from fastapi.testclient import TestClient
 from app.main import create_app
 from app.services.keep_alive_service import (
     get_keep_alive_stats,
+    resolve_keep_alive_interval_seconds,
     resolve_keep_alive_url,
     start_keep_alive,
     stop_keep_alive,
@@ -82,4 +83,32 @@ async def test_keep_alive_start_and_stop():
         stop_keep_alive()
         await asyncio.sleep(0.01)
         assert task.cancelled() or task.done()
+
+
+def test_keep_alive_interval_seconds_and_webhook_origin_fallback():
+    """Verify sub-minute KEEP_ALIVE_INTERVAL_SECONDS support and webhook URL origin fallback."""
+    with patch.dict(
+        os.environ,
+        {
+            "KEEP_ALIVE_URL": "",
+            "RENDER_EXTERNAL_URL": "",
+            "RENDER_EXTERNAL_HOSTNAME": "",
+            "WHATSAPP_WEBHOOK_URL": "https://clinic-ai-platform-1rep.onrender.com/webhook/whatsapp",
+            "KEEP_ALIVE_INTERVAL_SECONDS": "",
+            "KEEP_ALIVE_INTERVAL_MINUTES": "",
+        },
+        clear=False,
+    ):
+        assert resolve_keep_alive_url() == "https://clinic-ai-platform-1rep.onrender.com"
+        assert resolve_keep_alive_interval_seconds() == 30
+
+    with patch.dict(
+        os.environ,
+        {"KEEP_ALIVE_INTERVAL_SECONDS": "20", "KEEP_ALIVE_INTERVAL_MINUTES": "10"},
+        clear=False,
+    ):
+        assert resolve_keep_alive_interval_seconds() == 20
+
+    with patch.dict(os.environ, {"KEEP_ALIVE_INTERVAL_SECONDS": "3"}, clear=False):
+        assert resolve_keep_alive_interval_seconds() == 10
 

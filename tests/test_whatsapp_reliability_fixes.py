@@ -340,3 +340,32 @@ def test_rebooking_cancelled_slot_in_postgres():
             s.query(Clinic).filter(Clinic.id == tid).delete()
             s.commit()
 
+
+def test_whatsapp_handler_interactive_failure_falls_back_to_plain_text():
+    """If Meta rejects an interactive message, WhatsAppHandler must fall back to send_text."""
+    import asyncio
+
+    settings = _make_settings()
+    mock_client = MagicMock()
+    mock_client.send_interactive_buttons.return_value = {"success": False, "status_code": 400, "error": "Invalid button"}
+    mock_client.send_text.return_value = {"success": True, "status_code": 200, "data": {"messages": [{"id": "wamid.fb1"}]}}
+
+    mock_graph = MagicMock()
+    mock_graph.invoke.return_value = {
+        "response": "Hello! Welcome to our clinic.",
+        "ui": "welcome_menu",
+        "messages": [],
+    }
+    handler = WhatsAppHandler(settings=settings, graph=mock_graph, client=mock_client, sessions=SessionStore())
+    asyncio.run(
+        handler._handle_message(
+            message=WhatsAppMessage.model_validate({"from": "919876543210", "id": "wamid.fb_in1", "timestamp": "1", "type": "text", "text": {"body": "hi"}}),
+            tenant_id="tenant_a",
+            phone_number_id="10001",
+        )
+    )
+    assert mock_client.send_interactive_buttons.call_count == 1
+    assert mock_client.send_text.call_count == 1
+    sent_kw = mock_client.send_text.call_args.kwargs
+    assert "Welcome to our clinic" in sent_kw.get("text", "")
+

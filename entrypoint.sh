@@ -17,12 +17,12 @@ import time
 db_url = os.environ.get("DATABASE_URL", "").strip()
 clean_url = db_url.replace("postgresql+psycopg2://", "postgresql://").replace("postgresql+psycopg://", "postgresql://")
 
-max_retries = 30
+max_retries = 10
 connected = False
 for attempt in range(1, max_retries + 1):
     try:
         import psycopg2
-        conn = psycopg2.connect(clean_url)
+        conn = psycopg2.connect(clean_url, connect_timeout=5)
         conn.close()
         print(f"[STARTUP] PostgreSQL database connection established successfully on attempt {attempt}.")
         connected = True
