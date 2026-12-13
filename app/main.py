@@ -104,11 +104,17 @@ def create_app() -> FastAPI:
 
     from .db.session import is_db_configured, get_session_factory, get_engine
     if is_db_configured():
-        # Fail-fast check: ensure PostgreSQL is healthy and accessible at startup
+        # Verify PostgreSQL connectivity at startup without crashing boot on transient sleep/wake delays
         from sqlalchemy import text
         engine = get_engine()
-        with engine.connect() as conn:
-            conn.execute(text("SELECT 1"))
+        try:
+            with engine.connect() as conn:
+                conn.execute(text("SELECT 1"))
+        except Exception as db_exc:
+            logging.getLogger(__name__).warning(
+                "Startup PostgreSQL ping failed (%s); continuing startup so /health and lazy reconnects stay available.",
+                db_exc,
+            )
 
         session_factory = get_session_factory()
         from .repositories.postgres_crm_repositories import (

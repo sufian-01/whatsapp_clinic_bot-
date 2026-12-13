@@ -182,7 +182,7 @@ class WhatsAppHandler:
         # 1. Process delivery statuses (always safe to process; updates DB if message ID exists)
         if value.statuses:
             for status_obj in value.statuses:
-                self._handle_status(status_obj, tenant_id)
+                await asyncio.to_thread(self._handle_status, status_obj, tenant_id)
 
         # 2. Process incoming messages
         if value.messages:
@@ -277,7 +277,7 @@ class WhatsAppHandler:
             if not is_feature_enabled(flags, FEATURE_VOICE_INBOUND):
                 logger.info("[WHATSAPP AUDIO] Feature 'voice_inbound' disabled for tenant=%s", tenant_id)
                 disabled_msg = get_disabled_feature_message(FEATURE_VOICE_INBOUND, clinic_name, support_phone)
-                self.client.send_text(sender_phone, disabled_msg, phone_number_id=phone_number_id)
+                await asyncio.to_thread(self.client.send_text, sender_phone, disabled_msg, phone_number_id=phone_number_id)
                 return
 
             audio_obj = message.audio or message.voice
@@ -298,13 +298,13 @@ class WhatsAppHandler:
             if not audio_bytes:
                 logger.error("[WHATSAPP AUDIO] Failed to download audio media_id=%s", media_id)
                 err_text = "I received your voice note, but could not download it. Please try sending it again or typing your message."
-                self.client.send_text(sender_phone, err_text, phone_number_id=phone_number_id)
+                await asyncio.to_thread(self.client.send_text, sender_phone, err_text, phone_number_id=phone_number_id)
                 return
 
             if not self.sarvam or not getattr(self.sarvam, "available", False):
                 logger.warning("[WHATSAPP AUDIO] Sarvam AI service not configured")
                 err_text = "Voice features are currently unavailable. Please send your query as a text message."
-                self.client.send_text(sender_phone, err_text, phone_number_id=phone_number_id)
+                await asyncio.to_thread(self.client.send_text, sender_phone, err_text, phone_number_id=phone_number_id)
                 return
 
             temp_path = None
@@ -323,7 +323,7 @@ class WhatsAppHandler:
             except Exception as e:
                 logger.warning("[WHATSAPP AUDIO] Sarvam STT transcription failed: %s", e)
                 err_text = "I received your voice note, but couldn't understand it clearly. Could you please record it again or type your message?"
-                self.client.send_text(sender_phone, err_text, phone_number_id=phone_number_id)
+                await asyncio.to_thread(self.client.send_text, sender_phone, err_text, phone_number_id=phone_number_id)
                 return
             finally:
                 if temp_path and temp_path.exists():
@@ -341,27 +341,22 @@ class WhatsAppHandler:
             logger.info("[WHATSAPP WEBHOOK] selected store/tenant: %s", tenant_id)
             logger.info("=" * 60)
 
-        # Persist conversation and inbound message in PostgreSQL
+        # Persist conversation and inbound message in PostgreSQL off the event loop
         conv_id = None
         if self.repository:
             try:
-                conversation = self.repository.get_or_create_conversation(
-                    tenant_id=tenant_id,
-                    phone_number=sender_phone,
-                    wa_id=message.from_,
-                    profile_name=profile_name,
-                )
-                conv_id = conversation.id if conversation else None
                 preview_body = user_input if user_input else f"[{message.type}]"
                 raw_json = json.dumps(message.model_dump())
-                _, is_db_dup = self.repository.record_inbound_message(
-                    tenant_id=tenant_id,
-                    conversation_id=conv_id,
-                    whatsapp_message_id=msg_id,
-                    phone_number=sender_phone,
-                    message_type=message.type,
-                    body=preview_body,
-                    raw_payload=raw_json,
+                conv_id, is_db_dup = await asyncio.to_thread(
+                    self._persist_inbound_sync,
+                    tenant_id,
+                    sender_phone,
+                    message.from_,
+                    profile_name,
+                    msg_id,
+                    message.type,
+                    preview_body,
+                    raw_json,
                 )
                 if is_db_dup:
                     logger.info("Ignoring duplicate WhatsApp message (database deduplication): %s", msg_id)
@@ -372,7 +367,8 @@ class WhatsAppHandler:
         if self.audit:
             try:
                 safe_sender = hashlib.sha256(sender_phone.encode()).hexdigest()[:10]
-                self.audit.record(
+                await asyncio.to_thread(
+                    self.audit.record,
                     user="whatsapp_patient",
                     action="WHATSAPP_MESSAGE_RECEIVED",
                     entity_type="message",
@@ -382,9 +378,9 @@ class WhatsAppHandler:
             except Exception:
                 pass
 
-        # Mark message as read asynchronously
+        # Mark message as read without blocking the asyncio event loop
         try:
-            self.client.mark_as_read(msg_id, phone_number_id=phone_number_id)
+            await asyncio.to_thread(self.client.mark_as_read, msg_id, phone_number_id=phone_number_id)
         except Exception:
             pass
 
@@ -395,25 +391,17 @@ class WhatsAppHandler:
                 "are reviewed directly with the doctor during your appointment.\n\n"
                 "You can message me to book, check, reschedule, or cancel appointments, or ask about clinic timings!"
             )
-            res = self.client.send_text(sender_phone, guidance, phone_number_id=phone_number_id)
+            res = await asyncio.to_thread(self.client.send_text, sender_phone, guidance, phone_number_id=phone_number_id)
             if self.repository:
-                try:
-                    out_wamid = (
-                        res.get("data", {}).get("messages", [{}])[0].get("id")
-                        if res and res.get("data") else None
-                    )
-                    self.repository.record_outbound_message(
-                        tenant_id=tenant_id,
-                        conversation_id=conv_id,
-                        whatsapp_message_id=out_wamid,
-                        phone_number=sender_phone,
-                        message_type="text",
-                        body=guidance,
-                        status="sent" if res.get("success") else "failed",
-                        raw_payload=json.dumps(res) if res else None,
-                    )
-                except Exception:
-                    pass
+                await asyncio.to_thread(
+                    self._record_outbound_sync,
+                    tenant_id,
+                    conv_id,
+                    sender_phone,
+                    "text",
+                    guidance,
+                    res,
+                )
             return
 
         if not user_input:
@@ -536,25 +524,81 @@ class WhatsAppHandler:
                             "I apologize, but I am temporarily unable to complete your request. "
                             f"Please try again shortly or contact our clinic directly at {support}."
                         )
-                        res = self.client.send_text(sender_phone, err_reply, phone_number_id=phone_number_id)
+                        res = await asyncio.to_thread(
+                            self.client.send_text,
+                            sender_phone,
+                            err_reply,
+                            phone_number_id=phone_number_id,
+                        )
                         if self.repository:
-                            try:
-                                out_wamid = (
-                                    res.get("data", {}).get("messages", [{}])[0].get("id")
-                                    if res and res.get("data") else None
-                                )
-                                self.repository.record_outbound_message(
-                                    tenant_id=tenant_id,
-                                    conversation_id=conv_id,
-                                    whatsapp_message_id=out_wamid,
-                                    phone_number=sender_phone,
-                                    message_type="text",
-                                    body=err_reply,
-                                    status="sent" if res.get("success") else "failed",
-                                    raw_payload=json.dumps(res) if res else None,
-                                )
-                            except Exception:
-                                pass
+                            await asyncio.to_thread(
+                                self._record_outbound_sync,
+                                tenant_id,
+                                conv_id,
+                                sender_phone,
+                                "text",
+                                err_reply,
+                                res,
+                            )
+
+    def _persist_inbound_sync(
+        self,
+        tenant_id: str,
+        sender_phone: str,
+        wa_id: str,
+        profile_name: Optional[str],
+        msg_id: str,
+        message_type: str,
+        preview_body: str,
+        raw_json: str,
+    ) -> tuple[Optional[str], bool]:
+        """Persist inbound conversation and message in a worker thread."""
+        conversation = self.repository.get_or_create_conversation(
+            tenant_id=tenant_id,
+            phone_number=sender_phone,
+            wa_id=wa_id,
+            profile_name=profile_name,
+        )
+        conv_id = conversation.id if conversation else None
+        _, is_db_dup = self.repository.record_inbound_message(
+            tenant_id=tenant_id,
+            conversation_id=conv_id,
+            whatsapp_message_id=msg_id,
+            phone_number=sender_phone,
+            message_type=message_type,
+            body=preview_body,
+            raw_payload=raw_json,
+        )
+        return conv_id, is_db_dup
+
+    def _record_outbound_sync(
+        self,
+        tenant_id: str,
+        conversation_id: Optional[str],
+        recipient: str,
+        message_type: str,
+        body: str,
+        res: Optional[Dict[str, Any]],
+    ) -> None:
+        """Persist outbound WhatsApp message status safely in a worker thread."""
+        try:
+            out_wamid = (
+                res.get("data", {}).get("messages", [{}])[0].get("id")
+                if res and res.get("data") else None
+            )
+            self.repository.record_outbound_message(
+                tenant_id=tenant_id,
+                conversation_id=conversation_id,
+                whatsapp_message_id=out_wamid,
+                phone_number=recipient,
+                message_type=message_type,
+                body=body,
+                status="sent" if (res and res.get("success")) else "failed",
+                raw_payload=json.dumps(res) if res else None,
+                error_details=res.get("error") if (res and not res.get("success")) else None,
+            )
+        except Exception:
+            logger.exception("Failed to record outbound WhatsApp message in repository.")
 
     def _extract_message_text(self, message: WhatsAppMessage) -> tuple[str, bool]:
         """Extract user prompt from various WhatsApp message types."""
@@ -624,23 +668,23 @@ class WhatsAppHandler:
                             effective_phone_id,
                         )
                         if media_id:
-                            voice_res = self.client.send_audio(recipient, media_id, phone_number_id=effective_phone_id)
+                            voice_res = await asyncio.to_thread(
+                                self.client.send_audio,
+                                recipient,
+                                media_id,
+                                phone_number_id=effective_phone_id,
+                            )
                             logger.info(">>> [STEP 4b: VOICE NOTE DISPATCH SUCCESS] Voice note sent to WhatsApp! Meta ID: %s", media_id)
                             if self.repository and tenant_id:
-                                try:
-                                    v_wamid = voice_res.get("data", {}).get("messages", [{}])[0].get("id") if voice_res and voice_res.get("data") else None
-                                    self.repository.record_outbound_message(
-                                        tenant_id=tenant_id,
-                                        conversation_id=conversation_id,
-                                        whatsapp_message_id=v_wamid,
-                                        phone_number=recipient,
-                                        message_type="audio",
-                                        body="[Voice note reply]",
-                                        status="sent" if voice_res.get("success") else "failed",
-                                        raw_payload=json.dumps(voice_res) if voice_res else None,
-                                    )
-                                except Exception:
-                                    pass
+                                await asyncio.to_thread(
+                                    self._record_outbound_sync,
+                                    tenant_id,
+                                    conversation_id,
+                                    recipient,
+                                    "audio",
+                                    "[Voice note reply]",
+                                    voice_res,
+                                )
             except Exception as e:
                 logger.warning("Voice reply generation or sending failed: %s", e)
 
@@ -665,7 +709,8 @@ class WhatsAppHandler:
                 {"id": "btn_my_reports", "title": "My Reports"[:20]},
             ]
             logger.info(">>> [OUTBOUND INTERACTIVE] Sending Welcome Greeting Menu Buttons (1st time)")
-            res = self.client.send_interactive_buttons(
+            res = await asyncio.to_thread(
+                self.client.send_interactive_buttons,
                 to=recipient,
                 body=_format_whatsapp_markdown(response_text)[:1024],
                 buttons=buttons,
@@ -694,7 +739,8 @@ class WhatsAppHandler:
 
             body_text = _format_whatsapp_markdown(response_text)
             logger.info(">>> [OUTBOUND INTERACTIVE] Sending Doctor Selection List (%d doctors)", len(rows))
-            res = self.client.send_interactive_list(
+            res = await asyncio.to_thread(
+                self.client.send_interactive_list,
                 to=recipient,
                 body=body_text[:1024],
                 button_text="Select Doctor",
@@ -710,11 +756,12 @@ class WhatsAppHandler:
             slots = state.get("available_slots", [])
             if 1 <= len(slots) <= 3:
                 buttons = [
-                    {"id": f"slot:{s.get('Slot ID', '')}", "title": s.get("Start Time", "")[:20]}
+                    {"id": f"slot:{s.get('Slot ID', '')}", "title": (s.get("Start Time") or "Slot")[:20]}
                     for s in slots
                 ]
                 logger.info(">>> [OUTBOUND INTERACTIVE] Sending %d Slot Buttons", len(buttons))
-                res = self.client.send_interactive_buttons(
+                res = await asyncio.to_thread(
+                    self.client.send_interactive_buttons,
                     to=recipient,
                     body=_format_whatsapp_markdown(response_text)[:1024],
                     buttons=buttons,
@@ -725,13 +772,14 @@ class WhatsAppHandler:
                 rows = [
                     {
                         "id": f"slot:{s.get('Slot ID', '')}",
-                        "title": f"{s.get('Start Time', '')} - {s.get('End Time', '')}"[:24],
+                        "title": f"{s.get('Start Time', '')} - {s.get('End Time', '')}".strip(" -")[:24] or "Slot",
                         "description": f"Date: {s.get('Date', '')}"[:72],
                     }
                     for s in slots[:10]
                 ]
                 logger.info(">>> [OUTBOUND INTERACTIVE] Sending Slot List (%d slots)", len(rows))
-                res = self.client.send_interactive_list(
+                res = await asyncio.to_thread(
+                    self.client.send_interactive_list,
                     to=recipient,
                     body=_format_whatsapp_markdown(response_text)[:1024],
                     button_text="Select Time Slot",
@@ -758,7 +806,8 @@ class WhatsAppHandler:
                 {"id": "cancel", "title": "Change / Cancel"},
             ]
             logger.info(">>> [OUTBOUND INTERACTIVE] Sending Booking Confirmation Buttons")
-            res = self.client.send_interactive_buttons(
+            res = await asyncio.to_thread(
+                self.client.send_interactive_buttons,
                 to=recipient,
                 body=_format_whatsapp_markdown(response_text)[:1024],
                 buttons=buttons,
@@ -780,7 +829,8 @@ class WhatsAppHandler:
                 ]
             logger.info(">>> [OUTBOUND INTERACTIVE] Sending Payment Options Buttons")
 
-            res = self.client.send_interactive_buttons(
+            res = await asyncio.to_thread(
+                self.client.send_interactive_buttons,
                 to=recipient,
                 body=_format_whatsapp_markdown(response_text)[:1024],
                 buttons=buttons,
@@ -796,7 +846,8 @@ class WhatsAppHandler:
                 {"id": "keep_appointment", "title": "Keep Appointment"},
             ]
             logger.info(">>> [OUTBOUND INTERACTIVE] Sending Cancel Confirmation Buttons")
-            res = self.client.send_interactive_buttons(
+            res = await asyncio.to_thread(
+                self.client.send_interactive_buttons,
                 to=recipient,
                 body=_format_whatsapp_markdown(response_text)[:1024],
                 buttons=buttons,
@@ -812,7 +863,8 @@ class WhatsAppHandler:
                 {"id": "cancel_reschedule", "title": "Keep Current"},
             ]
             logger.info(">>> [OUTBOUND INTERACTIVE] Sending Reschedule Confirmation Buttons")
-            res = self.client.send_interactive_buttons(
+            res = await asyncio.to_thread(
+                self.client.send_interactive_buttons,
                 to=recipient,
                 body=_format_whatsapp_markdown(response_text)[:1024],
                 buttons=buttons,
@@ -836,7 +888,8 @@ class WhatsAppHandler:
                     "description": f"{d} at {t} (Token: {tok})"[:72],
                 })
             logger.info(">>> [OUTBOUND INTERACTIVE] Sending Appointment Selection List (%d appts)", len(rows))
-            res = self.client.send_interactive_list(
+            res = await asyncio.to_thread(
+                self.client.send_interactive_list,
                 to=recipient,
                 body=_format_whatsapp_markdown(response_text)[:1024],
                 button_text="Select Appointment",
@@ -849,12 +902,30 @@ class WhatsAppHandler:
         # CASE H: Default Clean Formatted Text Message
         else:
             clean_text = _format_whatsapp_markdown(response_text)
-            res = self.client.send_text(
+            res = await asyncio.to_thread(
+                self.client.send_text,
                 to=recipient,
                 text=clean_text,
                 phone_number_id=effective_phone_id,
             )
             msg_type = "text"
+
+        # Fallback: if an interactive message failed (e.g. Meta formatting constraint), deliver as plain text
+        if msg_type == "interactive" and not (res and res.get("success")):
+            logger.warning(
+                "[WHATSAPP SEND] Interactive message failed (%s); falling back to plain text.",
+                res.get("error") if res else "no response",
+            )
+            clean_text = _format_whatsapp_markdown(response_text)
+            fallback_res = await asyncio.to_thread(
+                self.client.send_text,
+                to=recipient,
+                text=clean_text,
+                phone_number_id=effective_phone_id,
+            )
+            if fallback_res and fallback_res.get("success"):
+                res = fallback_res
+                msg_type = "text"
 
         logger.info("[WHATSAPP SEND] API response status=%s", res.get("status_code"))
         logger.info("[WHATSAPP SEND] API response body=%s", res.get("raw_response") or json.dumps(res.get("data") or {}))
@@ -884,23 +955,14 @@ class WhatsAppHandler:
             logger.error("!" * 60)
 
         if self.repository and tenant_id:
-            try:
-                out_wamid = (
-                    res.get("data", {}).get("messages", [{}])[0].get("id")
-                    if res and res.get("data") else None
-                )
-                self.repository.record_outbound_message(
-                    tenant_id=tenant_id,
-                    conversation_id=conversation_id,
-                    whatsapp_message_id=out_wamid,
-                    phone_number=recipient,
-                    message_type=msg_type,
-                    body=response_text,
-                    status="sent" if res.get("success") else "failed",
-                    raw_payload=json.dumps(res) if res else None,
-                    error_details=res.get("error") if not res.get("success") else None,
-                )
-            except Exception:
-                logger.exception("Failed to record outbound WhatsApp message in repository.")
+            await asyncio.to_thread(
+                self._record_outbound_sync,
+                tenant_id,
+                conversation_id,
+                recipient,
+                msg_type,
+                response_text,
+                res,
+            )
 
         return res

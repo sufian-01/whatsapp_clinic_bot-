@@ -59,11 +59,11 @@ services:
       - key: CRM_SECRET_KEY
         generateValue: true
 
-      # Anti-Sleep Keep-Alive Configuration (Pings /health every 10 mins)
+      # Anti-Sleep Keep-Alive Configuration (Pings /health every 30 seconds)
       - key: KEEP_ALIVE_ENABLED
         value: "true"
-      - key: KEEP_ALIVE_INTERVAL_MINUTES
-        value: "10"
+      - key: KEEP_ALIVE_INTERVAL_SECONDS
+        value: "30"
 
       # AI & Meta WhatsApp Channel (Prompts for keys during deployment)
       - key: GEMINI_API_KEY

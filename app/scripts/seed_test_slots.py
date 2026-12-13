@@ -131,6 +131,17 @@ def seed_slots(
         doc_map = {d.doctor_id: d for d in doctors}
         logger.info("Found %d doctors for tenant '%s'", len(doc_map), tenant_id)
 
+        # Fetch all existing slot keys in a single query to avoid N+1 cold-start slowness
+        existing_keys = set(
+            session.execute(
+                select(
+                    AppointmentSlot.doctor_id,
+                    AppointmentSlot.date,
+                    AppointmentSlot.start_time,
+                ).where(AppointmentSlot.tenant_id == tenant_id)
+            ).all()
+        )
+
         # Loop through all doctors in the tenant
         for d_code, doc in doc_map.items():
             timings = DOCTOR_SCHEDULES.get(d_code, DEFAULT_TIMINGS)
@@ -140,17 +151,7 @@ def seed_slots(
                 clean_date = d_str.replace("-", "")
 
                 for seq, (s_time, e_time) in enumerate(timings, 1):
-                    # Check if slot already exists
-                    existing = session.execute(
-                        select(AppointmentSlot).where(
-                            AppointmentSlot.tenant_id == tenant_id,
-                            AppointmentSlot.doctor_id == doc.id,
-                            AppointmentSlot.date == d_str,
-                            AppointmentSlot.start_time == s_time,
-                        )
-                    ).scalars().first()
-
-                    if existing:
+                    if (doc.id, d_str, s_time) in existing_keys:
                         skipped_count += 1
                         continue
 
